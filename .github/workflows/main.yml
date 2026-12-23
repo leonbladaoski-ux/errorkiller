@@ -1,0 +1,232 @@
+data-lang="yaml" >name: Build ErrorKiller Mod
+
+on:
+  workflow_dispatch: # Pozwala uruchomić ręcznie z zakładki Actions
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        
+      - name: Create project structure
+        run: |
+          mkdir -p src/main/java/com/example/errorkiller/mixin
+          mkdir -p src/main/java/com/example/errorkiller/client
+          mkdir -p src/main/java/com/example/errorkiller/config
+          mkdir -p src/main/resources
+          
+      - name: Write build.gradle
+        run: cat << 'EOF' > build.gradle
+plugins { id 'fabric-loom' version '1.6.0'; id 'java' }
+group = 'com.example'; version = '1.0.0'; archivesBaseName = 'errorkiller'
+repositories { mavenCentral(); maven { url 'https://maven.fabricmc.net/' }; maven { url 'https://maven.elytra.dev/' } }
+dependencies {
+  minecraft 'com.mojang:minecraft:1.21.4'
+  mappings 'net.fabricmc:yarn:1.21.4+build.1:v2'
+  modImplementation 'net.fabricmc:fabric-loader:0.16.14'
+  modApi 'net.fabricmc:fabric-api:0.99.0+1.21.4'
+  modImplementation 'me.shedaniel:cloth-config:15.0.137-fabric'
+  include 'net.fabricmc:fabric-mixin-compile-extensions:1.3.1+v23.06.22'
+}
+loom { mappings = 'yarn' }
+java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
+tasks.named('remapJar') { duplicatesStrategy = DuplicatesStrategy.EXCLUDE }
+EOF
+
+      - name: Write gradle.properties
+        run: echo "fabric_loader_version=0.16.14\nyarn_mappings=1.21.4+build.1+v2\nminecraft_version=1.21.4\nmod_version=1.0.0" > gradle.properties
+
+      - name: Write settings.gradle
+        run: echo "rootProject.name = 'errorkiller'" > settings.gradle
+
+      - name: Write fabric.mod.json
+        run: cat << 'EOF' > src/main/resources/fabric.mod.json
+{
+  "schemaVersion": 1, "id": "errorkiller", "version": "${mod_version}", "name": "ERRORKILLER",
+  "description": "Water + Lever -> Cobweb instantly. Toggle with ] key. Config via Mod Menu.",
+  "authors": ["DarkAI"], "license": "MIT", "environment": "*",
+  "entrypoints": {
+    "main": ["com.example.errorkiller.ErrorKillerMod"],
+    "client": ["com.example.errorkiller.client.ErrorKillerClient"],
+    "modmenu": ["com.example.errorkiller.config.ErrorKillerModMenu"]
+  },
+  "mixins": ["mixins.errorkiller.json"],
+  "depends": { "fabricloader": ">=0.16.14", "minecraft": "~1.21.4", "java": ">=21", "fabric-api": "*", "cloth-config2": ">=15.0.137" },
+  "custom": { "modmenu:api": true }
+}
+EOF
+
+      - name: Write mixins.errorkiller.json
+        run: cat << 'EOF' > src/main/resources/mixins.errorkiller.json
+{ "required": true, "package": "com.example.errorkiller.mixin", "compatibilityLevel": "JAVA_21", "mixins": ["FluidMixin", "WaterFluidMixin"], "injectors": { "defaultRequire": 1 } }
+EOF
+
+      - name: Write Java Sources
+        run: |
+          # ErrorKillerMod.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/ErrorKillerMod.java
+package com.example.errorkiller;
+import com.example.errorkiller.config.ErrorKillerConfig;
+import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
+import net.minecraft.block.Blocks;
+import net.minecraft.block.LeverBlock;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.server.world.ServerWorld;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.World;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+public class ErrorKillerMod implements ModInitializer {
+  public static final String MOD_ID = "errorkiller";
+  public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+  public static boolean ENABLED = true;
+  @Override public void onInitialize() {
+    ErrorKillerConfig.load(); ENABLED = ErrorKillerConfig.INSTANCE.general.enabled;
+    ServerLifecycleEvents.SERVER_STARTED.register(s -> { ErrorKillerConfig.load(); ENABLED = ErrorKillerConfig.INSTANCE.general.enabled; });
+    LOGGER.info("[ERRORKILLER] Initialized. Enabled: {}", ENABLED);
+  }
+  public static boolean tryConvertLever(World world, BlockPos pos) {
+    if (!ENABLED || world.isClient()) return false;
+    var state = world.getBlockState(pos);
+    if (!(state.getBlock() instanceof LeverBlock)) return false;
+    net.minecraft.block.Block.dropStack(world, pos, new ItemStack(Items.LEVER));
+    world.setBlockState(pos, Blocks.COBWEB.getDefaultState(), 20);
+    return true;
+  }
+  public static void setEnabled(boolean enabled) { ENABLED = enabled; ErrorKillerConfig.INSTANCE.general.enabled = enabled; ErrorKillerConfig.save(); }
+}
+EOF
+
+          # FluidMixin.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/mixin/FluidMixin.java
+package com.example.errorkiller.mixin;
+import com.example.errorkiller.ErrorKillerMod;
+import net.minecraft.block.BlockState;
+import net.minecraft.fluid.Fluid;
+import net.minecraft.fluid.FluidState;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.world.WorldAccess;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(Fluid.class)
+public abstract class FluidMixin {
+  @Inject(method = "spreadTo", at = @At("HEAD"), cancellable = true)
+  private void onSpreadTo(WorldAccess world, BlockPos pos, BlockState state, FluidState fluidState, CallbackInfoReturnable<Boolean> cir) {
+    if (ErrorKillerMod.tryConvertLever(world, pos)) cir.setReturnValue(false);
+  }
+}
+EOF
+
+          # WaterFluidMixin.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/mixin/WaterFluidMixin.java
+package com.example.errorkiller.mixin;
+import com.example.errorkiller.ErrorKillerMod;
+import net.minecraft.fluid.WaterFluid;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.random.Random;
+import net.minecraft.world.World;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(WaterFluid.class)
+public abstract class WaterFluidMixin {
+  @Inject(method = "randomTick", at = @At("HEAD"))
+  private void onRandomTick(BlockPos pos, World world, net.minecraft.block.BlockState state, Random random, CallbackInfo ci) {
+    if (!ErrorKillerMod.ENABLED || world.isClient()) return;
+    ErrorKillerMod.tryConvertLever(world, pos.down());
+  }
+}
+EOF
+
+          # ErrorKillerClient.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/client/ErrorKillerClient.java
+package com.example.errorkiller.client;
+import com.example.errorkiller.ErrorKillerMod;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+public class ErrorKillerClient implements ClientModInitializer {
+  public static KeyBinding TOGGLE_KEY;
+  @Override public void onInitializeClient() {
+    TOGGLE_KEY = KeyBindingHelper.registerKeyBinding(new KeyBinding("key.errorkiller.toggle", GLFW.GLFW_KEY_RIGHT_BRACKET, "category.errorkiller"));
+    ClientTickEvents.END_CLIENT_TICK.register(client -> {
+      while (TOGGLE_KEY.wasPressed()) {
+        boolean newState = !ErrorKillerMod.ENABLED;
+        ErrorKillerMod.setEnabled(newState);
+        if (client.player != null) client.player.sendMessage(Text.literal("§c[ERRORKILLER] §r" + (newState ? "§aWŁĄCZONY" : "§cWYŁĄCZONY")), true);
+      }
+    });
+  }
+}
+EOF
+
+          # ErrorKillerConfig.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/config/ErrorKillerConfig.java
+package com.example.errorkiller.config;
+import com.example.errorkiller.ErrorKillerMod;
+import me.shedaniel.autoconfig.AutoConfig;
+import me.shedaniel.autoconfig.ConfigData;
+import me.shedaniel.autoconfig.annotation.Config;
+import me.shedaniel.autoconfig.annotation.ConfigEntry;
+import me.shedaniel.autoconfig.serializer.GsonConfigSerializer;
+@Config(name = "errorkiller")
+public class ErrorKillerConfig implements ConfigData {
+  public static ErrorKillerConfig INSTANCE = new ErrorKillerConfig();
+  @ConfigEntry.Gui.CollapsibleObject
+  public static class General { public boolean enabled = true; }
+  public General general = new General();
+  public static void load() { INSTANCE = AutoConfig.getConfigHolder(ErrorKillerConfig.class).getConfig(); ErrorKillerMod.ENABLED = INSTANCE.general.enabled; }
+  public static void save() { AutoConfig.getConfigHolder(ErrorKillerConfig.class).save(); }
+}
+EOF
+
+          # ErrorKillerModMenu.java
+          cat << 'EOF' > src/main/java/com/example/errorkiller/config/ErrorKillerModMenu.java
+package com.example.errorkiller.config;
+import me.shedaniel.autoconfig.AutoConfig;
+import me.shedaniel.autoconfig.serializer.GsonConfigSerializer;
+import net.fabricmc.fabric.api.client.modmenu.v1.ModMenuApi;
+import net.fabricmc.fabric.api.client.modmenu.v1.ConfigScreenFactory;
+import me.shedaniel.clothconfig2.api.ConfigBuilder;
+import me.shedaniel.clothconfig2.gui.entries.BooleanListEntry;
+import net.minecraft.text.Text;
+import net.minecraft.client.gui.screen.Screen;
+public class ErrorKillerModMenu implements ModMenuApi {
+  @Override public ConfigScreenFactory<?> getModConfigScreenFactory() {
+    return parent -> {
+      var builder = ConfigBuilder.create().setParentScreen(parent).setTitle(Text.literal("ERRORKILLER Config")).setSavingRunnable(ErrorKillerConfig::save);
+      builder.getOrCreateCategory(Text.literal("General")).addEntry(BooleanListEntry.builder().setText(Text.literal("Enabled")).setDefaultValue(true).setValueRef(() -> ErrorKillerConfig.INSTANCE.general.enabled, val -> ErrorKillerConfig.INSTANCE.general.enabled = val).build());
+      return builder.build();
+    };
+  }
+}
+EOF
+
+      - name: Build with Gradle
+        run: ./gradlew build
+
+      - name: Upload JAR Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: errorkiller-1.21.4.jar
+          path: build/libs/errorkiller-1.0.0.jar
